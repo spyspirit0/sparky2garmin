@@ -95,6 +95,7 @@ class Config:
     use_import_endpoint: bool
     fit_manufacturer: str
     fit_product: int | None
+    weight_unit: str  # "auto", "kg" or "lb"
 
     @property
     def state_path(self) -> Path:
@@ -134,6 +135,7 @@ class Config:
             use_import_endpoint=env_bool("GARMIN_USE_IMPORT_ENDPOINT", False),
             fit_manufacturer=os.getenv("FIT_MANUFACTURER", "development"),
             fit_product=int(product) if product else None,
+            weight_unit=(os.getenv("WEIGHT_UNIT") or "auto").strip().lower(),
         )
 
 
@@ -199,12 +201,20 @@ class SparkyClient:
     def whoami(self) -> dict[str, Any]:
         return self.get("identity/user")
 
+    def preferences(self) -> dict[str, Any]:
+        if not hasattr(self, "_prefs"):
+            try:
+                self._prefs = self.get("user-preferences") or {}
+            except requests.RequestException:
+                self._prefs = {}
+        return self._prefs
+
     def timezone(self) -> str | None:
-        try:
-            prefs = self.get("user-preferences")
-        except requests.RequestException:
-            return None
-        return (prefs or {}).get("timezone") or None
+        return self.preferences().get("timezone") or None
+
+    def weight_unit(self) -> str | None:
+        unit = (self.preferences().get("default_weight_unit") or "").strip().lower()
+        return "lb" if unit in {"lb", "lbs", "pound", "pounds"} else ("kg" if unit else None)
 
     def sessions_since(self, since: dt.date) -> list[dict[str, Any]]:
         """Diary sessions (newest first) with entry_date >= since."""
@@ -316,6 +326,53 @@ def normalize_name(name: str) -> list[str]:
     return tokens
 
 
+# Common gym / machine names (free-exercise-db naming used by SparkyFitness)
+# whose closest Garmin catalog entry the automatic matching misses.
+# Keys are lowercase; values are exact Garmin catalog names or
+# {"category": ..., "exercise": ...}. A user's exercise_map.json wins over these.
+BUILTIN_MAP: dict[str, Any] = {
+    "ab crunch machine": "Crunch",
+    "alternate hammer curl": "Dumbbell Hammer Curl",
+    "hammer curls": "Dumbbell Hammer Curl",
+    "barbell curl": "Barbell Biceps Curl",
+    "ez-bar curl": "Close-grip EZ-Bar Biceps Curl",
+    "reverse barbell curl": "Reverse-grip Barbell Biceps Curl",
+    "standing biceps cable curl": "Cable Biceps Curl",
+    "preacher curl": "EZ-Bar Preacher Curl",
+    "machine preacher curls": "EZ-Bar Preacher Curl",
+    "seated dumbbell palms-down wrist curl": "Dumbbell Reverse Wrist Curl",
+    "seated dumbbell palms-up wrist curl": "Dumbbell Wrist Curl",
+    "palms-down wrist curl over a bench": "Barbell Reverse Wrist Curl",
+    "palms-up barbell wrist curl over a bench": "Barbell Wrist Curl",
+    "calf press": "Seated Calf Raise",
+    "calf press on the leg press machine": "Calf Raise",
+    "seated calf raise": "Seated Calf Raise",
+    "leverage incline chest press": "Incline Smith Machine Bench Press",
+    "leverage chest press": "Smith Machine Bench Press",
+    "machine bench press": "Smith Machine Bench Press",
+    "smith machine incline bench press": "Incline Smith Machine Bench Press",
+    "machine shoulder (military) press": "Military Press",
+    "leverage shoulder press": "Military Press",
+    "machine triceps extension": "Triceps Extension",
+    "triceps pushdown": "Triceps Extension",
+    "triceps pushdown - rope attachment": "Triceps Extension",
+    "seated leg curl": "Leg Curl",
+    "lying leg curls": "Leg Curl",
+    "leg extensions": {"category": "SQUAT", "exercise": ""},
+    "butterfly": "Fly",
+    "pec deck": "Fly",
+    "cable crossover": "Cable Crossover",
+    "thigh abductor": "Standing Hip Abduction",
+    "thigh adductor": "Standing Adduction",
+    "lat pulldown": "Lat Pull-down",
+    "wide-grip lat pulldown": "Wide-grip Lat Pull-down",
+    "seated cable rows": "Seated Cable Row",
+    "leg press": "Leg Press",
+    "smith machine squat": "Squat",
+    "hack squat": "Squat",
+}
+
+
 @dataclass
 class GarminExercise:
     category: str | None  # e.g. "BENCH_PRESS"; None = unknown
@@ -370,6 +427,11 @@ class ExerciseMapper:
         if key in self.overrides:
             hit = self._from_override(self.overrides[key])
             if hit:
+                return hit
+        if key in BUILTIN_MAP:
+            hit = self._from_override(BUILTIN_MAP[key])
+            if hit:
+                hit.how = "builtin"
                 return hit
         if key in self.by_lower:
             e = self.by_lower[key]
@@ -986,7 +1048,7 @@ def encode_fit(act: PlannedActivity, cfg: Config) -> bytes:
             active["repetitions"] = s.reps
         if s.weight_kg is not None:
             active["weight"] = s.weight_kg
-            active["weight_display_unit"] = "kilogram"
+            active["weight_display_unit"] = "pound" if cfg.weight_unit == "lb" else "kilogram"
         enc.write_mesg(active)
         if s.rest_after > 0:
             enc.write_mesg({
@@ -1083,7 +1145,9 @@ def _exercise_step(g: GarminExercise, name: str, st: dict[str, Any]) -> dict[str
         step["exerciseName"] = g.exercise or None
     weight = _finite(st.get("weight"))
     if weight and weight > 0:
-        step["weightValue"] = weight * 1000.0
+        # Garmin reads weightValue as kilograms (sending grams showed 90 718 kg).
+        # Sparky stores kg; full precision so 200 lb comes back as exactly 200.
+        step["weightValue"] = round(weight, 6)
         step["weightUnit"] = {"unitId": 8, "unitKey": "kilogram", "factor": 1000.0}
     return step
 
@@ -1293,6 +1357,8 @@ def upload_activity(api, act: PlannedActivity, cfg: Config) -> tuple[int | None,
 
 
 def resolve_timezone(cfg: Config, sparky: SparkyClient | None) -> str:
+    if cfg.weight_unit not in {"kg", "lb"}:
+        cfg.weight_unit = (sparky.weight_unit() if sparky else None) or "kg"
     if cfg.timezone:
         return cfg.timezone
     tz = sparky.timezone() if sparky else None
@@ -1333,10 +1399,10 @@ def cmd_activities(cfg: Config, args) -> int:
     for act in sorted(planned, key=lambda a: a.start):
         known = state.activities.get(act.key)
         label = f"{act.start.astimezone(ZoneInfo(tz)):%Y-%m-%d %H:%M} {act.title} [{act.health_type}, {len(act.sets)} séries]"
-        if known and known.get("fingerprint") == act.fingerprint:
+        if known and known.get("fingerprint") == act.fingerprint and not args.force:
             unchanged += 1
             continue
-        if known and not args.update_changed:
+        if known and not (args.update_changed or args.force):
             unchanged += 1
             log.debug("modifiée dans Sparky mais déjà envoyée (utilisez --update-changed): %s", label)
             continue
@@ -1433,8 +1499,8 @@ def cmd_workouts(cfg: Config, args) -> int:
 
 
 def cmd_sync(cfg: Config, args) -> int:
-    rc = cmd_workouts(cfg, argparse.Namespace(dry_run=args.dry_run, include_shared=False, name=None, force=False, verbose=False))
-    rc |= cmd_activities(cfg, argparse.Namespace(dry_run=args.dry_run, since=args.since, update_changed=args.update_changed, save_fit=None))
+    rc = cmd_workouts(cfg, argparse.Namespace(dry_run=args.dry_run, include_shared=False, name=None, force=args.force, verbose=False))
+    rc |= cmd_activities(cfg, argparse.Namespace(dry_run=args.dry_run, since=args.since, update_changed=args.update_changed, save_fit=None, force=args.force))
     return rc
 
 
@@ -1479,6 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="N'envoie rien, affiche ce qui serait fait")
     p.add_argument("--update-changed", action="store_true", help="Remplace sur Garmin les séances modifiées dans Sparky")
     p.add_argument("--save-fit", metavar="DOSSIER", help="Avec --dry-run: écrit les fichiers FIT pour inspection")
+    p.add_argument("--force", action="store_true", help="Renvoie aussi les séances déjà envoyées (remplace l'activité Garmin)")
 
     p = sub.add_parser("workouts", help="Envoie les workouts (presets) comme entraînements Garmin")
     p.add_argument("--dry-run", action="store_true")
@@ -1490,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--since")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--update-changed", action="store_true")
+    p.add_argument("--force", action="store_true", help="Renvoie tout (activités et entraînements)")
 
     p = sub.add_parser("map", help="Montre l'exercice Garmin choisi pour un nom Sparky")
     p.add_argument("names", nargs="*")

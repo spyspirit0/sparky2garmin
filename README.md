@@ -64,6 +64,7 @@ Autres commandes :
 | --- | --- |
 | `workouts [--name Push] [--force]` | Envoie/met à jour les presets comme entraînements Garmin |
 | `activities [--since DATE] [--update-changed]` | Envoie les séances terminées. `--update-changed` remplace sur Garmin une séance modifiée ensuite dans Sparky |
+| `sync --force` | Renvoie tout : remplace les activités et entraînements déjà envoyés (après une correction de noms d'exercices, par exemple) |
 | `activities --dry-run --save-fit ./fit` | Écrit les fichiers FIT générés pour inspection |
 | `map "Nom d'exercice" ...` | Montre l'exercice Garmin choisi |
 | `map --search curl` | Cherche dans le catalogue Garmin (1527 exercices) |
@@ -110,10 +111,11 @@ Mise à jour : bouton Update de l'app (ou Restart avec "pull image") quand une n
 Garmin n'accepte que les exercices de son propre catalogue. Chaque nom Sparky est associé, dans cet ordre :
 
 1. à votre correspondance manuelle dans `data/exercise_map.json` (voir `exercise_map.example.json`) ;
-2. au nom identique du catalogue Garmin ;
-3. au nom le plus proche (ex. `Barbell Bench Press - Medium Grip` vers `Barbell Bench Press`) ;
-4. à une catégorie par mots-clés, y compris en français (`Développé couché` vers Bench Press, `Tractions` vers Pull Up, `Gainage` vers Plank...) ;
-5. sinon, exercice inconnu (la série est quand même envoyée).
+2. à une table intégrée de noms de machines et d'exercices de salle courants (`BUILTIN_MAP` dans le script) ;
+3. au nom identique du catalogue Garmin ;
+4. au nom le plus proche (ex. `Barbell Bench Press - Medium Grip` vers `Barbell Bench Press`) ;
+5. à une catégorie par mots-clés, y compris en français (`Développé couché` vers Bench Press, `Tractions` vers Pull Up, `Gainage` vers Plank...) ;
+6. sinon, exercice inconnu (la série est quand même envoyée).
 
 Après chaque synchronisation, la liste des associations approximatives et des exercices non reconnus est affichée : corrigez-les dans `data/exercise_map.json`, par exemple :
 

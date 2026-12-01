@@ -18,6 +18,7 @@ def test_all():
         cfg = make_cfg(tmp)
         sparky = s2g.SparkyClient(cfg)
         assert s2g.resolve_timezone(cfg, sparky) == "Europe/Paris"
+        assert cfg.weight_unit == "lb"
         sessions = sparky.sessions_since(dt.date(2026, 11, 1))
         assert len(sessions) == 5
         mapper = s2g.ExerciseMapper(cfg.exercise_map_path)
@@ -66,6 +67,7 @@ def test_all():
                     assert active[0]["category"] in (["bench_press"], "bench_press")
                     assert active[0]["repetitions"] == 10 and abs(active[0]["weight"] - 60) < 0.1
                     assert sess["total_elapsed_time"] == 55 * 60
+                    assert active[0]["weight_display_unit"] == "pound"
 
         # Workouts
         presets = sparky.workout_presets()
@@ -87,6 +89,12 @@ def test_all():
         sup = [st for st in steps if st.get("numberOfIterations") == 3][0]
         assert len(sup["workoutSteps"]) == 3  # lateral raise, pushdown, rest
         assert steps[-1]["endCondition"]["conditionTypeKey"] == "time"  # plank 60s, trailing rest dropped
+        # 200 lb stored by Sparky as kg must reach Garmin as 90.718474 kg, not grams.
+        lb200 = 200 * 0.45359237
+        step = s2g._exercise_step(s2g.GarminExercise("BENCH_PRESS", "BARBELL_BENCH_PRESS"), "Bench", {"reps": 5, "weight": lb200})
+        assert step["weightUnit"]["unitKey"] == "kilogram"
+        assert abs(step["weightValue"] - 90.718474) < 1e-6
+        assert round(step["weightValue"] / 0.45359237, 3) == 200.0
         print("mapping approx:", mapper.approximate, "unmapped:", mapper.unmapped)
 
         # CLI dry runs

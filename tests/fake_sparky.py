@@ -20,7 +20,7 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/api/identity/user":
             body = {"activeUserId": "u-1", "activeUserFullName": "Test"}
         elif u.path == "/api/user-preferences":
-            body = {"timezone": "Europe/Paris"}
+            body = {"timezone": "Europe/Paris", "default_weight_unit": "lbs"}
         else:
             self.send_response(404); self.end_headers(); return
         data = json.dumps(body).encode()

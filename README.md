@@ -78,15 +78,32 @@ Cron, toutes les heures :
 0 * * * * cd /chemin/sparky2garmin && .venv/bin/python sparky2garmin.py sync >> data/sync.log 2>&1
 ```
 
-Ou Docker (première connexion Garmin en interactif, ensuite la boucle tourne seule) :
+### Docker / TrueNAS
 
-```bash
-docker compose run --rm sparky2garmin python sparky2garmin.py login
+Chaque push sur `main` construit l'image `ghcr.io/spyspirit0/sparky2garmin:latest` (GitHub Actions, amd64 et arm64). L'image ne contient aucun secret : `.env`, jetons Garmin, `state.json` et `exercise_map.json` vivent dans le volume `/data`.
+
+1. Créez un dossier pour les données, par exemple `/mnt/tank/apps/sparky2garmin`, et mettez-y un `.env` (copie de `.env.example`, `chmod 600`).
+2. TrueNAS : Apps, Discover Apps, menu ⋮, **Install via YAML** :
+
+```yaml
+services:
+  sparky2garmin:
+    image: ghcr.io/spyspirit0/sparky2garmin:latest
+    container_name: sparky2garmin
+    volumes:
+      - /mnt/tank/apps/sparky2garmin:/data
+    environment:
+      - SYNC_INTERVAL=21600
+    restart: unless-stopped
 ```
 
+3. Shell de l'app, une seule fois :
+
 ```bash
-docker compose up -d
+python sparky2garmin.py login
 ```
+
+Mise à jour : bouton Update de l'app (ou Restart avec "pull image") quand une nouvelle image est publiée. Hors TrueNAS, `docker compose up -d` avec le `docker-compose.yml` du dépôt fait la même chose.
 
 ## Correspondance des exercices
 

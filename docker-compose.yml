@@ -1,9 +1,9 @@
 services:
   sparky2garmin:
-    build: .
-    env_file: .env
-    environment:
-      - SYNC_INTERVAL=3600
+    image: ghcr.io/spyspirit0/sparky2garmin:latest
+    container_name: sparky2garmin
     volumes:
       - ./data:/data
+    environment:
+      - SYNC_INTERVAL=21600
     restart: unless-stopped

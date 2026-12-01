@@ -1,0 +1,6 @@
+{
+  "_comment": "Copiez ce fichier en data/exercise_map.json. Clé = nom de l'exercice dans SparkyFitness. Valeur = nom exact du catalogue Garmin (voir: python sparky2garmin.py map --search <mot>) ou {\"category\": ..., \"exercise\": ...}.",
+  "Leg Extensions": {"category": "SQUAT", "exercise": ""},
+  "Hammer Curls": "Dumbbell Hammer Curl",
+  "Mon exercice maison": {"category": "TOTAL_BODY", "exercise": ""}
+}

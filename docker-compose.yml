@@ -1,0 +1,9 @@
+services:
+  sparky2garmin:
+    build: .
+    env_file: .env
+    environment:
+      - SYNC_INTERVAL=3600
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

@@ -1,0 +1,4 @@
+garminconnect==0.3.21
+garmin-fit-sdk==21.222.0
+pydantic>=2.7
+requests>=2.31

@@ -87,6 +87,7 @@ class Config:
     data_dir: Path
     timezone: str | None
     lookback_days: int
+    schedule_days: int
     default_set_seconds: int
     default_rest_seconds: int
     workout_name_prefix: str
@@ -123,6 +124,7 @@ class Config:
             data_dir=data_dir,
             timezone=os.getenv("TIMEZONE") or None,
             lookback_days=env_int("LOOKBACK_DAYS", 14),
+            schedule_days=env_int("SCHEDULE_DAYS", 28),
             default_set_seconds=env_int("DEFAULT_SET_SECONDS", 45),
             default_rest_seconds=env_int("DEFAULT_REST_SECONDS", 90),
             workout_name_prefix=os.getenv("WORKOUT_NAME_PREFIX", ""),
@@ -147,7 +149,7 @@ class Config:
 class State:
     def __init__(self, path: Path):
         self.path = path
-        self.data: dict[str, Any] = {"activities": {}, "workouts": {}}
+        self.data: dict[str, Any] = {"activities": {}, "workouts": {}, "schedule": {}, "plan_workouts": {}}
         if path.is_file():
             self.data.update(json.loads(path.read_text(encoding="utf-8")))
 
@@ -164,6 +166,14 @@ class State:
     @property
     def workouts(self) -> dict[str, Any]:
         return self.data["workouts"]
+
+    @property
+    def schedule(self) -> dict[str, Any]:
+        return self.data.setdefault("schedule", {})
+
+    @property
+    def plan_workouts(self) -> dict[str, Any]:
+        return self.data.setdefault("plan_workouts", {})
 
 
 def content_hash(obj: Any) -> str:
@@ -241,6 +251,13 @@ class SparkyClient:
                 break
             page += 1
         return out
+
+    def workout_plans(self) -> list[dict[str, Any]]:
+        data = self.get("workout-plan-templates")
+        return data if isinstance(data, list) else (data or {}).get("plans", [])
+
+    def workout_preset(self, preset_id: int | str) -> dict[str, Any]:
+        return self.get(f"workout-presets/{preset_id}")
 
     def workout_presets(self) -> list[dict[str, Any]]:
         presets: list[dict[str, Any]] = []
@@ -1498,8 +1515,171 @@ def cmd_workouts(cfg: Config, args) -> int:
     return 1 if errors else 0
 
 
+# ---------------------------------------------------------------------------
+# Schedule: Sparky weekly workout plans -> Garmin calendar
+# ---------------------------------------------------------------------------
+
+
+def _sparky_weekday(day: dt.date) -> int:
+    """Sparky's day_of_week: 0 = Sunday ... 6 = Saturday."""
+    return (day.weekday() + 1) % 7
+
+
+def _upsert_garmin_workout(api, bucket: dict[str, Any], key: str, workout: dict[str, Any], dry_run: bool) -> int | None:
+    """Create or update one Garmin workout tracked under bucket[key]; returns its id."""
+    fp = content_hash(workout)
+    known = bucket.get(key) or {}
+    garmin_id = known.get("garmin_workout_id")
+    if garmin_id and known.get("fingerprint") == fp:
+        return garmin_id
+    if dry_run:
+        print(f"[simulation] {'mettrait à jour' if garmin_id else 'créerait'} l'entraînement: {workout['workoutName']}")
+        return garmin_id or -1
+    if garmin_id:
+        try:
+            api.update_workout(garmin_id, workout)
+        except Exception as exc:
+            if "404" not in str(exc):
+                raise
+            garmin_id = None
+    if not garmin_id:
+        garmin_id = (api.upload_workout(workout) or {}).get("workoutId")
+    bucket[key] = {"garmin_workout_id": garmin_id, "fingerprint": fp, "name": workout["workoutName"],
+                   "synced_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+    return garmin_id
+
+
+def _schedule_id(result: Any) -> int | None:
+    if isinstance(result, dict):
+        for k in ("workoutScheduleId", "scheduleId", "id"):
+            if result.get(k):
+                return result[k]
+    return None
+
+
+def planned_sessions(plans: list[dict[str, Any]], first: dt.date, last: dt.date) -> tuple[list[dict[str, Any]], list[str]]:
+    """Dated sessions of the active weekly plans between first and last (inclusive)."""
+    sessions, notes = [], []
+    for plan in plans:
+        if plan.get("is_active") is False:
+            continue
+        name = plan.get("plan_name") or "Plan"
+        if plan.get("schedule_type") == "sequential":
+            notes.append(f"plan séquentiel '{name}': pas de jours fixes, non planifié dans Garmin")
+            continue
+        start = dt.date.fromisoformat(str(plan.get("start_date") or first.isoformat())[:10])
+        end = dt.date.fromisoformat(str(plan["end_date"])[:10]) if plan.get("end_date") else None
+        groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for a in plan.get("assignments") or []:
+            if a.get("day_of_week") is None:
+                continue
+            groups.setdefault((int(a["day_of_week"]), int(a.get("session_index") or 0)), []).append(a)
+        day = max(first, start)
+        while day <= last and (end is None or day <= end):
+            for (weekday, session_index), group in sorted(groups.items()):
+                if weekday == _sparky_weekday(day):
+                    sessions.append({"date": day, "plan": plan, "session_index": session_index, "assignments": group})
+            day += dt.timedelta(days=1)
+    return sessions, notes
+
+
+def cmd_schedule(cfg: Config, args) -> int:
+    sparky = SparkyClient(cfg)
+    tz = resolve_timezone(cfg, sparky)
+    state = State(cfg.state_path)
+    mapper = ExerciseMapper(cfg.exercise_map_path)
+    today = dt.datetime.now(ZoneInfo(tz)).date()
+    last = today + dt.timedelta(days=args.days if args.days is not None else cfg.schedule_days)
+    sessions, notes = planned_sessions(sparky.workout_plans(), today, last)
+    for note in notes:
+        print(f"ℹ {note}")
+
+    api = None if args.dry_run else garmin_client(cfg)
+    errors = 0
+    wanted: dict[str, dict[str, Any]] = {}  # "date|garmin_workout_id" -> info
+    for sess in sessions:
+        plan = sess["plan"]
+        presets = [a for a in sess["assignments"] if a.get("workout_preset_id")]
+        singles = [a for a in sess["assignments"] if not a.get("workout_preset_id") and a.get("exercise_id")]
+        try:
+            targets: list[tuple[int | None, str]] = []
+            for a in presets:
+                pid = str(a["workout_preset_id"])
+                gid = (state.workouts.get(pid) or {}).get("garmin_workout_id")
+                if not gid:  # preset not synced yet (e.g. shared preset): send it now
+                    preset = sparky.workout_preset(pid)
+                    gid = _upsert_garmin_workout(api, state.workouts, pid, build_workout(preset, mapper, cfg), args.dry_run)
+                targets.append((gid, a.get("workout_preset_name") or f"preset {pid}"))
+            if singles:
+                pseudo = {
+                    "name": singles[0].get("session_name") or plan.get("plan_name") or "Séance",
+                    "description": f"Plan SparkyFitness: {plan.get('plan_name', '')}",
+                    "exercises": [
+                        {"exercise_name": a.get("exercise_name") or "", "sets": a.get("sets") or [],
+                         "superset_group": None, "sort_order": a.get("sort_order")}
+                        for a in singles
+                    ],
+                }
+                key = f"{plan['id']}:{sess['date'].weekday()}:{sess['session_index']}"
+                gid = _upsert_garmin_workout(api, state.plan_workouts, key, build_workout(pseudo, mapper, cfg), args.dry_run)
+                targets.append((gid, pseudo["name"]))
+            for gid, label in targets:
+                if gid:
+                    wanted[f"{sess['date'].isoformat()}|{gid}"] = {"date": sess["date"].isoformat(), "workout": gid, "label": label}
+        except Exception as exc:
+            errors += 1
+            print(f"✘ {sess['date']} {plan.get('plan_name')}: {exc}")
+        if not args.dry_run:
+            state.save()
+
+    added = removed = kept = 0
+    for key, info in sorted(wanted.items()):
+        if key in state.schedule:
+            kept += 1
+            continue
+        if args.dry_run:
+            print(f"[simulation] planifierait {info['date']}: {info['label']}")
+            continue
+        try:
+            sid = _schedule_id(api.schedule_workout(info["workout"], info["date"]))
+            state.schedule[key] = {**info, "schedule_id": sid}
+            state.save()
+            added += 1
+            print(f"✔ {info['date']} {info['label']} -> calendrier Garmin")
+        except Exception as exc:
+            errors += 1
+            print(f"✘ {info['date']} {info['label']}: {exc}")
+
+    # Upcoming sessions we placed that the plan no longer has: take them off.
+    for key, info in sorted(state.schedule.items()):
+        if key in wanted or info["date"] < today.isoformat() or info["date"] > last.isoformat():
+            continue
+        if args.dry_run:
+            print(f"[simulation] retirerait {info['date']}: {info.get('label')}")
+            continue
+        try:
+            if info.get("schedule_id"):
+                api.unschedule_workout(info["schedule_id"])
+            del state.schedule[key]
+            state.save()
+            removed += 1
+            print(f"✔ retiré du calendrier: {info['date']} {info.get('label')}")
+        except Exception as exc:
+            errors += 1
+            print(f"✘ retrait {info['date']} {info.get('label')}: {exc}")
+
+    # Forget past entries so the state file stays small.
+    for key in [k for k, v in state.schedule.items() if v["date"] < (today - dt.timedelta(days=60)).isoformat()]:
+        del state.schedule[key]
+    if not args.dry_run:
+        state.save()
+    print(f"Calendrier ({today} au {last}): {added} ajoutés, {removed} retirés, {kept} déjà en place, {errors} erreurs")
+    return 1 if errors else 0
+
+
 def cmd_sync(cfg: Config, args) -> int:
     rc = cmd_workouts(cfg, argparse.Namespace(dry_run=args.dry_run, include_shared=False, name=None, force=args.force, verbose=False))
+    rc |= cmd_schedule(cfg, argparse.Namespace(dry_run=args.dry_run, days=None))
     rc |= cmd_activities(cfg, argparse.Namespace(dry_run=args.dry_run, since=args.since, update_changed=args.update_changed, save_fit=None, force=args.force))
     return rc
 
@@ -1553,7 +1733,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--include-shared", action="store_true", help="Inclut les presets publics/partagés d'autres utilisateurs")
     p.add_argument("--force", action="store_true", help="Renvoie même si rien n'a changé")
 
-    p = sub.add_parser("sync", help="workouts + activities")
+    p = sub.add_parser("schedule", help="Place les séances des plans hebdomadaires Sparky dans le calendrier Garmin")
+    p.add_argument("--days", type=int, help="Nombre de jours à planifier à l'avance (défaut: SCHEDULE_DAYS)")
+    p.add_argument("--dry-run", action="store_true")
+
+    p = sub.add_parser("sync", help="workouts + schedule + activities")
     p.add_argument("--since")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--update-changed", action="store_true")
@@ -1574,7 +1758,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     handlers = {
         "login": cmd_login, "check": cmd_check, "activities": cmd_activities,
-        "workouts": cmd_workouts, "sync": cmd_sync, "map": cmd_map,
+        "workouts": cmd_workouts, "schedule": cmd_schedule, "sync": cmd_sync, "map": cmd_map,
     }
     return handlers[args.cmd](cfg, args)
 

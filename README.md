@@ -6,6 +6,7 @@ Copie vos **exercices** et **workouts** de [SparkyFitness](https://github.com/Co
 | --- | --- |
 | Séance terminée (journal d'exercices) : musculation, course, vélo, etc. | **Activité** (avec séries, reps, charges et repos pour la musculation, distance/calories/FC pour le cardio) |
 | Workout / preset (modèle de séance) | **Entraînement** structuré, envoyable sur la montre |
+| Plan d'entraînement hebdomadaire | Séances placées dans le **calendrier** Garmin (donc sur la montre le bon jour) |
 
 Seules les données **créées dans SparkyFitness** sont envoyées (sources `Manual`, `Sparky`, `Workout Preset`, `Workout Plan`), comme le fait SparkyFitness pour Apple Health / Health Connect. Ce qui vient déjà de Garmin, Strava, Health Connect, etc. n'est jamais renvoyé : pas de doublons en boucle. Les séances seulement planifiées ou non terminées sont ignorées.
 
@@ -64,6 +65,7 @@ Autres commandes :
 | --- | --- |
 | `workouts [--name Push] [--force]` | Envoie/met à jour les presets comme entraînements Garmin |
 | `activities [--since DATE] [--update-changed]` | Envoie les séances terminées. `--update-changed` remplace sur Garmin une séance modifiée ensuite dans Sparky |
+| `schedule [--days 28]` | Place les séances des plans hebdomadaires Sparky dans le calendrier Garmin (et les déplace/retire si le plan change). Les plans séquentiels n'ont pas de jours fixes et ne sont pas planifiés |
 | `sync --force` | Renvoie tout : remplace les activités et entraînements déjà envoyés (après une correction de noms d'exercices, par exemple) |
 | `activities --dry-run --save-fit ./fit` | Écrit les fichiers FIT générés pour inspection |
 | `map "Nom d'exercice" ...` | Montre l'exercice Garmin choisi |

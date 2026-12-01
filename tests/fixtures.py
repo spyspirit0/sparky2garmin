@@ -90,3 +90,25 @@ PRESETS = [
         {"id": 5, "exercise_id": "e", "image_url": None, "exercise_name": "Squat", "category": "Strength",
          "superset_group": None, "sets": [_set(1, 5, 100)]}]},
 ]
+
+def _assign(aid, dow, preset_id=None, preset_name=None, exercise=None, sets=None, session_index=0, name=None):
+    return {"id": aid, "day_of_week": dow, "sort_order": aid, "session_index": session_index,
+            "session_name": name, "workout_preset_id": preset_id, "workout_preset_name": preset_name,
+            "exercise_id": "ex" if exercise else None, "exercise_name": exercise, "sets": sets or []}
+
+PLANS = [
+    {"id": 1, "user_id": "u-1", "plan_name": "Split 3 jours", "description": None, "start_date": "2026-11-01",
+     "end_date": None, "is_active": True, "schedule_type": "weekly", "entry_mode": "prompt",
+     "assignments": [
+        _assign(1, 1, preset_id=3, preset_name="Push Day"),            # Monday
+        _assign(2, 3, preset_id=9, preset_name="Public preset"),       # Wednesday (not synced yet)
+        _assign(3, 5, exercise="Squat", sets=[_set(1, 5, 100), _set(2, 5, 100)], name="Jambes"),  # Friday
+        _assign(4, 5, exercise="Leg Press", sets=[_set(1, 10, 150)], name="Jambes"),
+     ]},
+    {"id": 2, "user_id": "u-1", "plan_name": "Cycle A/B", "description": None, "start_date": "2026-11-01",
+     "end_date": None, "is_active": True, "schedule_type": "sequential", "entry_mode": "prompt",
+     "assignments": [_assign(5, None, preset_id=3, preset_name="Push Day", session_index=0)]},
+    {"id": 3, "user_id": "u-1", "plan_name": "Ancien", "description": None, "start_date": "2026-01-01",
+     "end_date": "2026-02-01", "is_active": False, "schedule_type": "weekly", "entry_mode": "prompt",
+     "assignments": [_assign(6, 2, preset_id=3, preset_name="Push Day")]},
+]

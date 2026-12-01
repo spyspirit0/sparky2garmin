@@ -175,6 +175,10 @@ class State:
     def plan_workouts(self) -> dict[str, Any]:
         return self.data.setdefault("plan_workouts", {})
 
+    @property
+    def weights(self) -> dict[str, Any]:
+        return self.data.setdefault("weights", {})
+
 
 def content_hash(obj: Any) -> str:
     return hashlib.sha1(
@@ -251,6 +255,10 @@ class SparkyClient:
                 break
             page += 1
         return out
+
+    def check_ins(self, start: dt.date, end: dt.date) -> list[dict[str, Any]]:
+        data = self.get(f"measurements/check-in-measurements-range/{start.isoformat()}/{end.isoformat()}")
+        return data if isinstance(data, list) else []
 
     def workout_plans(self) -> list[dict[str, Any]]:
         data = self.get("workout-plan-templates")
@@ -1677,9 +1685,125 @@ def cmd_schedule(cfg: Config, args) -> int:
     return 1 if errors else 0
 
 
+# ---------------------------------------------------------------------------
+# Weigh-ins: Sparky check-in measurements -> Garmin weight / body composition
+# ---------------------------------------------------------------------------
+
+
+def _pos(v: Any) -> float | None:
+    f = _finite(v)
+    return f if f is not None and f > 0 else None
+
+
+def weigh_in_values(row: dict[str, Any]) -> dict[str, float] | None:
+    """What Garmin can store from one Sparky check-in row (kg, %, kcal)."""
+    weight = _pos(row.get("weight"))
+    if weight is None or not 20 <= weight <= 400:
+        return None
+    values: dict[str, float] = {"weight": round(weight, 3)}
+    for src, dst in (("body_fat_percentage", "percent_fat"), ("body_water_percentage", "percent_hydration"),
+                     ("bone_mass_kg", "bone_mass"), ("muscle_mass_kg", "muscle_mass"), ("bmr", "basal_met")):
+        v = _pos(row.get(src))
+        if v is not None:
+            values[dst] = round(v, 2)
+    height = _pos(row.get("height"))
+    if height and 100 <= height <= 250:  # cm
+        values["bmi"] = round(weight / (height / 100) ** 2, 1)
+    return values
+
+
+# The library writes FIT fields with int(value * scale), which truncates
+# (90.718 kg -> 90.71). Round to each field's resolution and add a hair so
+# the truncation lands on the rounded value.
+_FIT_SCALE = {"weight": 100, "percent_fat": 100, "percent_hydration": 100, "bone_mass": 100,
+              "muscle_mass": 100, "basal_met": 4, "bmi": 10}
+
+
+def _fit_safe(values: dict[str, float]) -> dict[str, float]:
+    out = {}
+    for k, v in values.items():
+        scale = _FIT_SCALE.get(k)
+        out[k] = (round(v * scale) + 0.01) / scale if scale else v
+    return out
+
+
+def _garmin_day_weights_kg(api, day: str) -> list[tuple[float, Any]]:
+    """(kg, samplePk) of the weigh-ins Garmin already has on that day."""
+    data = api.get_daily_weigh_ins(day) or {}
+    out = []
+    for w in data.get("dateWeightList") or []:
+        raw = _finite(w.get("weight"))
+        if raw is None:
+            continue
+        out.append((raw / 1000.0 if raw > 1000 else raw, w.get("samplePk")))  # Garmin returns grams
+    return out
+
+
+def _weigh_in_time(row: dict[str, Any], day: str, tz: str) -> str:
+    """Local naive ISO time for the weigh-in: when it was saved that day, else 08:00."""
+    saved = _parse_instant(row.get("updated_at"))
+    if saved:
+        local = saved.astimezone(ZoneInfo(tz))
+        if local.date().isoformat() == day:
+            return local.replace(tzinfo=None, microsecond=0).isoformat()
+    return f"{day}T08:00:00"
+
+
+def cmd_weight(cfg: Config, args) -> int:
+    sparky = SparkyClient(cfg)
+    tz = resolve_timezone(cfg, sparky)
+    state = State(cfg.state_path)
+    today = dt.datetime.now(ZoneInfo(tz)).date()
+    since = dt.date.fromisoformat(args.since) if args.since else today - dt.timedelta(days=cfg.lookback_days)
+    rows: dict[str, dict[str, Any]] = {}
+    for row in sparky.check_ins(since, today):  # newest first: keep the first row per day
+        rows.setdefault(str(row.get("entry_date"))[:10], row)
+
+    api = None if args.dry_run else garmin_client(cfg)
+    sent = updated = present = errors = 0
+    for day in sorted(rows):
+        values = weigh_in_values(rows[day])
+        if not values:
+            continue
+        fp = content_hash(values)
+        known = state.weights.get(day)
+        if known and known.get("fingerprint") == fp and not args.force:
+            continue
+        label = f"{day} {values['weight']:g} kg" + (f", {values['percent_fat']:g} % gras" if "percent_fat" in values else "")
+        if args.dry_run:
+            print(f"[simulation] enverrait la pesée {label}")
+            continue
+        try:
+            existing = _garmin_day_weights_kg(api, day)
+            if known:  # changed in Sparky since we sent it: drop our old weigh-in first
+                for kg, pk in existing:
+                    if pk and abs(kg - known["weight"]) < 0.05:
+                        api.delete_weigh_in(pk, day)
+                existing = [(kg, pk) for kg, pk in existing if abs(kg - known["weight"]) >= 0.05]
+            if any(abs(kg - values["weight"]) < 0.05 for kg, _ in existing):
+                # Same weight already on Garmin (from the scale, Garmin itself, or us): nothing to add.
+                state.weights[day] = {"fingerprint": fp, "weight": values["weight"], "note": "déjà présent"}
+                state.save()
+                present += 1
+                continue
+            api.add_body_composition(_weigh_in_time(rows[day], day, tz), **_fit_safe(values))
+            state.weights[day] = {"fingerprint": fp, "weight": values["weight"],
+                                  "synced_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            state.save()
+            updated += bool(known)
+            sent += not known
+            print(f"✔ pesée {label} -> Garmin")
+        except Exception as exc:
+            errors += 1
+            print(f"✘ pesée {label}: {exc}")
+    print(f"Pesées: {sent} envoyées, {updated} mises à jour, {present} déjà sur Garmin, {errors} erreurs")
+    return 1 if errors else 0
+
+
 def cmd_sync(cfg: Config, args) -> int:
     rc = cmd_workouts(cfg, argparse.Namespace(dry_run=args.dry_run, include_shared=False, name=None, force=args.force, verbose=False))
     rc |= cmd_schedule(cfg, argparse.Namespace(dry_run=args.dry_run, days=None))
+    rc |= cmd_weight(cfg, argparse.Namespace(dry_run=args.dry_run, since=args.since, force=False))
     rc |= cmd_activities(cfg, argparse.Namespace(dry_run=args.dry_run, since=args.since, update_changed=args.update_changed, save_fit=None, force=args.force))
     return rc
 
@@ -1737,7 +1861,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=int, help="Nombre de jours à planifier à l'avance (défaut: SCHEDULE_DAYS)")
     p.add_argument("--dry-run", action="store_true")
 
-    p = sub.add_parser("sync", help="workouts + schedule + activities")
+    p = sub.add_parser("weight", help="Envoie les pesées SparkyFitness (poids, % gras, eau, muscle, os, BMR) vers Garmin")
+    p.add_argument("--since", help="Date de début YYYY-MM-DD (défaut: LOOKBACK_DAYS jours)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true", help="Revérifie aussi les jours déjà traités")
+
+    p = sub.add_parser("sync", help="workouts + schedule + weight + activities")
     p.add_argument("--since")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--update-changed", action="store_true")
@@ -1758,7 +1887,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     handlers = {
         "login": cmd_login, "check": cmd_check, "activities": cmd_activities,
-        "workouts": cmd_workouts, "schedule": cmd_schedule, "sync": cmd_sync, "map": cmd_map,
+        "workouts": cmd_workouts, "schedule": cmd_schedule, "weight": cmd_weight, "sync": cmd_sync, "map": cmd_map,
     }
     return handlers[args.cmd](cfg, args)
 

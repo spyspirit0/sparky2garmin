@@ -3,7 +3,7 @@ import json, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from fixtures import SESSIONS, PRESETS, PLANS
+from fixtures import SESSIONS, PRESETS, PLANS, CHECK_INS
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -17,6 +17,8 @@ class H(BaseHTTPRequestHandler):
             body = {"sessions": chunk, "pagination": {"page": page, "pageSize": size, "totalCount": len(SESSIONS), "hasMore": page*size < len(SESSIONS)}}
         elif u.path == "/api/workout-presets":
             body = {"presets": PRESETS, "total": len(PRESETS), "page": 1, "limit": 50}
+        elif u.path.startswith("/api/measurements/check-in-measurements-range/"):
+            body = CHECK_INS
         elif u.path == "/api/workout-plan-templates":
             body = PLANS
         elif u.path.startswith("/api/workout-presets/"):

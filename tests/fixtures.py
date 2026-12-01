@@ -112,3 +112,12 @@ PLANS = [
      "end_date": "2026-02-01", "is_active": False, "schedule_type": "weekly", "entry_mode": "prompt",
      "assignments": [_assign(6, 2, preset_id=3, preset_name="Push Day")]},
 ]
+
+CHECK_INS = [  # newest first, like the API
+    {"id": "c3", "entry_date": "2026-11-29", "updated_at": "2026-11-29T12:05:00Z", "weight": 90.718474,
+     "body_fat_percentage": 18.4, "body_water_percentage": 55.1, "muscle_mass_kg": 70.2, "bone_mass_kg": 3.4,
+     "bmr": 1850, "height": 180, "neck": 40, "waist": 88, "hips": None, "steps": None},
+    {"id": "c2", "entry_date": "2026-11-28", "updated_at": "2026-11-28T06:30:00Z", "weight": 91.2,
+     "body_fat_percentage": None, "height": None},
+    {"id": "c1", "entry_date": "2026-11-27", "updated_at": "2026-11-27T07:00:00Z", "weight": None, "waist": 89},
+]
